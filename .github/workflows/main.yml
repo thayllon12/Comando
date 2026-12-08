@@ -40,6 +40,18 @@ jobs:
           cp root_build.gradle $P/build.gradle
           cp app_build.gradle $P/app/build.gradle
 
+      - name: Validar JavaScript
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          html = Path("proj/app/src/main/assets/index.html").read_text(encoding="utf-8")
+          scripts = html.split("<script>")
+          if len(scripts) != 2 or "</script>" not in scripts[1]:
+              raise SystemExit("Bloco JavaScript principal não encontrado")
+          Path("proj/index-check.js").write_text(scripts[1].split("</script>", 1)[0], encoding="utf-8")
+          PY
+          node --check proj/index-check.js
+
       - name: Build
         working-directory: proj
         run: gradle assembleDebug --no-daemon --stacktrace
