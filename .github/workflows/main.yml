@@ -32,7 +32,7 @@ jobs:
           cp AndroidManifest.xml $P/app/src/main/
           cp themes.xml $R/values/
           cp ic_launcher.xml $R/mipmap-anydpi-v26/
-          cp ic_launcher_frente.png ic_notificacao.xml $R/drawable/
+          cp ic_launcher_frente.png ic_notificacao.xml logo.jpg $R/drawable/
           cp proguard-rules.pro $P/app/
           cp settings.gradle gradle.properties $P/
           cp root_build.gradle $P/build.gradle
