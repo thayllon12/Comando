@@ -375,26 +375,26 @@ function iniciarAudioEngine() {
   preGain = audioContext.createGain();
   shelf = audioContext.createBiquadFilter();
   shelf.type = 'lowshelf';
-  shelf.frequency.value = 140;
+  shelf.frequency.value = 120;
   picoFiltro = audioContext.createBiquadFilter();
   picoFiltro.type = 'peaking';
-  picoFiltro.frequency.value = 55;
-  picoFiltro.Q.value = 0.9;
+  picoFiltro.frequency.value = 65;
+  picoFiltro.Q.value = 0.85;
   limitador = audioContext.createDynamicsCompressor();
-  limitador.threshold.value = -3;
-  limitador.knee.value = 6;
-  limitador.ratio.value = 12;
-  limitador.attack.value = 0.003;
-  limitador.release.value = 0.12;
+  limitador.threshold.value = -6;
+  limitador.knee.value = 10;
+  limitador.ratio.value = 4;
+  limitador.attack.value = 0.006;
+  limitador.release.value = 0.18;
   analyser = audioContext.createAnalyser();
-  analyser.fftSize = 512;
-  analyser.smoothingTimeConstant = 0.78;
+  analyser.fftSize = 2048;
+  analyser.smoothingTimeConstant = 0.72;
   sourceNode.connect(preGain);
   preGain.connect(shelf);
   shelf.connect(picoFiltro);
-  picoFiltro.connect(limitador);
-  limitador.connect(analyser);
-  analyser.connect(audioContext.destination);
+  picoFiltro.connect(analyser);
+  analyser.connect(limitador);
+  limitador.connect(audioContext.destination);
   audioContext.onstatechange = () => {
     if (audioContext.state === 'suspended' && !audio.paused) audioContext.resume();
   };
@@ -404,9 +404,9 @@ function iniciarAudioEngine() {
 
 function aplicarGrave(valor) {
   graveAtual = Math.max(0, Math.min(1000, valor));
-  const db = graveAtual >= 100 ? ((graveAtual - 100) / 900) * 30 : ((graveAtual - 100) / 100) * 14;
-  const dbPico = graveAtual >= 100 ? ((graveAtual - 100) / 900) * 16 : 0;
-  const compensa = -Math.max(0, db) * 0.35;
+  const db = graveAtual >= 100 ? ((graveAtual - 100) / 900) * 15 : ((graveAtual - 100) / 100) * 12;
+  const dbPico = graveAtual >= 100 ? ((graveAtual - 100) / 900) * 8 : 0;
+  const compensa = -Math.max(0, db) * 0.22;
   if (motorIniciado) {
     const t = audioContext.currentTime;
     shelf.gain.setTargetAtTime(db, t, 0.03);
@@ -841,7 +841,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 function redimensionarCanvas() {
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
   canvas.width = window.innerWidth * dpr;
   canvas.height = window.innerHeight * dpr;
   canvas.style.width = window.innerWidth + 'px';
@@ -851,12 +851,12 @@ function redimensionarCanvas() {
 window.addEventListener('resize', redimensionarCanvas);
 window.addEventListener('orientationchange', () => setTimeout(redimensionarCanvas, 300));
 
-const NB = 96;
+const NB = 64;
 const suave = new Float32Array(NB);
 const picos = new Float32Array(NB);
 const ondas = [];
 const brasas = [];
-for (let i = 0; i < 70; i++) {
+for (let i = 0; i < 36; i++) {
   brasas.push({ x: Math.random(), y: Math.random(), v: 0.02 + Math.random() * 0.05, t: 0.6 + Math.random() * 1.8, f: Math.random() * 6 });
 }
 let dadosFreq;
@@ -864,6 +864,7 @@ let dadosOnda;
 let desenhando = false;
 let ultimoFrame = 0;
 let ultimaOnda = 0;
+const INTERVALO_FRAME = 1000 / 40;
 let graveAnterior = 0;
 let graveSuave = 0;
 
@@ -874,14 +875,25 @@ function iniciarVisualizador() {
 }
 
 function lerGrave() {
+  if (!dadosFreq || !audioContext) return 0;
+  const passo = audioContext.sampleRate / analyser.fftSize;
+  const inicio = Math.max(1, Math.floor(28 / passo));
+  const fim = Math.min(dadosFreq.length - 1, Math.ceil(150 / passo));
   let soma = 0;
-  for (let i = 1; i <= 6; i++) soma += dadosFreq[i];
-  return soma / 6 / 255;
+  let pesoTotal = 0;
+  for (let i = inicio; i <= fim; i++) {
+    const hz = i * passo;
+    const peso = hz <= 90 ? 1.35 : 0.8;
+    soma += (dadosFreq[i] / 255) * peso;
+    pesoTotal += peso;
+  }
+  return pesoTotal ? soma / pesoTotal : 0;
 }
 
 function desenhar(agora) {
   requestAnimationFrame(desenhar);
   if (!analyser) return;
+  if (agora - ultimoFrame < INTERVALO_FRAME) return;
   const dt = Math.min(0.05, (agora - ultimoFrame) / 1000 || 0.016);
   ultimoFrame = agora;
   analyser.getByteFrequencyData(dadosFreq);
