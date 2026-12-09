@@ -5,361 +5,353 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
-import android.content.BroadcastReceiver;
-import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
-import android.content.pm.ServiceInfo;
-import android.graphics.Bitmap;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
-import android.os.Handler;
+import android.media.MediaPlayer;
+import android.media.audiofx.BassBoost;
+import android.media.audiofx.Equalizer;
+import android.media.audiofx.Visualizer;
+import android.net.Uri;
+import android.os.Build;
 import android.os.IBinder;
-import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
-import android.support.v4.media.MediaMetadataCompat;
-import android.support.v4.media.session.MediaSessionCompat;
-import android.support.v4.media.session.PlaybackStateCompat;
-import android.webkit.WebView;
 
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.ServiceCompat;
 import androidx.core.content.ContextCompat;
 
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import android.content.pm.ServiceInfo;
+import android.support.v4.media.MediaMetadataCompat;
+import android.support.v4.media.session.MediaSessionCompat;
+import android.support.v4.media.session.PlaybackStateCompat;
+
+import java.io.File;
+import java.util.Arrays;
 
 public class PlayerService extends Service {
+    static final String ACTION_PLAY = "com.comandante.player.PLAY";
+    static final String ACTION_TOGGLE = "com.comandante.player.TOGGLE";
+    static final String ACTION_PAUSE = "com.comandante.player.PAUSE";
+    static final String ACTION_SEEK = "com.comandante.player.SEEK";
+    static final String ACTION_BASS = "com.comandante.player.BASS";
+    static final String EVENT_STATE = "com.comandante.player.STATE";
+    static final String EVENT_ERROR = "com.comandante.player.ERROR";
+    private static final String CHANNEL = "comandante_native_playback";
+    private static final int NOTIFICATION_ID = 71;
 
-    static final String A_ATUALIZAR = "com.comandante.player.ATUALIZAR";
-    static final String A_ANTERIOR = "com.comandante.player.ANTERIOR";
-    static final String A_ALTERNAR = "com.comandante.player.ALTERNAR";
-    static final String A_PROXIMA = "com.comandante.player.PROXIMA";
-    static final String A_FECHAR = "com.comandante.player.FECHAR";
+    static volatile byte[] visualData = new byte[48];
+    static volatile long duration;
 
-    private static final String CANAL = "reproducao";
-    private static final int ID_NOTIF = 7;
-    private static final String LOGO = Arquivos.BASE + "/assets/logo.jpg";
-
-    static volatile PlayerService instancia;
-
-    private final Handler principal = new Handler(Looper.getMainLooper());
-    private final ExecutorService exec = Executors.newSingleThreadExecutor();
-
-    private MediaSessionCompat sessao;
-    private AudioManager audio;
-    private AudioFocusRequest pedidoFoco;
+    private MediaPlayer player;
+    private MediaSessionCompat session;
+    private AudioManager audioManager;
+    private AudioFocusRequest focusRequest;
     private PowerManager.WakeLock wakeLock;
-    private NotificationManager gerenciador;
+    private BassBoost bassBoost;
+    private Equalizer equalizer;
+    private Visualizer visualizer;
+    private NotificationManager notifications;
+    private String title = "Comandante", artist = "", path = "";
+    private int bassLevel = 65;
+    private boolean prepared;
+    private boolean foreground;
+    private final android.os.Handler handler = new android.os.Handler();
 
-    private String titulo = "";
-    private String artista = "";
-    private String capaUrl = "";
-    private String capaCarregada = null;
-    private Bitmap capa;
-    private long duracao;
-    private long posicao;
-    private boolean tocando;
-    private boolean primeiroPlano;
-    private boolean temFoco;
-    private boolean retomarAoVoltarFoco;
-
-    private final BroadcastReceiver ruidoso = new BroadcastReceiver() {
-        @Override
-        public void onReceive(Context c, Intent i) {
-            if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(i.getAction())) comando("pause", 0);
+    private final Runnable ticker = new Runnable() {
+        @Override public void run() {
+            if (player != null && prepared) {
+                broadcastState();
+                publishSession();
+                handler.postDelayed(this, 500);
+            }
         }
     };
 
-    private final AudioManager.OnAudioFocusChangeListener focoListener = mudanca -> {
-        switch (mudanca) {
-            case AudioManager.AUDIOFOCUS_LOSS:
-                temFoco = false;
-                retomarAoVoltarFoco = false;
-                comando("pause", 0);
-                break;
-            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
-                retomarAoVoltarFoco = tocando;
-                comando("pause", 0);
-                break;
-            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
-                comando("duck", 0);
-                break;
-            case AudioManager.AUDIOFOCUS_GAIN:
-                temFoco = true;
-                comando("unduck", 0);
-                if (retomarAoVoltarFoco) {
-                    retomarAoVoltarFoco = false;
-                    comando("play", 0);
-                }
-                break;
-            default:
-                break;
-        }
-    };
-
-    static void enviar(Context c, String titulo, String artista, String capa, long dur, long pos, boolean tocando) {
-        final PlayerService s = instancia;
-        if (s != null) {
-            s.principal.post(() -> s.atualizar(titulo, artista, capa, dur, pos, tocando));
-            return;
-        }
-        try {
-            Intent i = new Intent(c, PlayerService.class).setAction(A_ATUALIZAR)
-                    .putExtra("titulo", titulo).putExtra("artista", artista).putExtra("capa", capa)
-                    .putExtra("dur", dur).putExtra("pos", pos).putExtra("tocando", tocando);
-            ContextCompat.startForegroundService(c, i);
-        } catch (Exception ignorado) {
-        }
-    }
-
-    static void encerrar(Context c) {
-        final PlayerService s = instancia;
-        if (s != null) s.principal.post(s::finalizar);
-    }
-
-    @Override
-    public void onCreate() {
+    @Override public void onCreate() {
         super.onCreate();
-        instancia = this;
-        audio = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-        gerenciador = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        NotificationChannel canal = new NotificationChannel(CANAL, "Reprodução", NotificationManager.IMPORTANCE_LOW);
-        canal.setShowBadge(false);
-        canal.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-        gerenciador.createNotificationChannel(canal);
-
-        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "comandante:reproducao");
+        audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
+        notifications = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Comandante:Playback");
         wakeLock.setReferenceCounted(false);
-
-        sessao = new MediaSessionCompat(this, "Comandante");
-        sessao.setFlags(MediaSessionCompat.FLAG_HANDLES_MEDIA_BUTTONS | MediaSessionCompat.FLAG_HANDLES_TRANSPORT_CONTROLS);
-        sessao.setCallback(new MediaSessionCompat.Callback() {
-            @Override
-            public void onPlay() {
-                comando("play", 0);
-            }
-
-            @Override
-            public void onPause() {
-                comando("pause", 0);
-            }
-
-            @Override
-            public void onSkipToNext() {
-                comando("next", 0);
-            }
-
-            @Override
-            public void onSkipToPrevious() {
-                comando("prev", 0);
-            }
-
-            @Override
-            public void onSeekTo(long pos) {
-                comando("seek", pos);
-            }
-
-            @Override
-            public void onStop() {
-                finalizar();
-            }
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationChannel channel = new NotificationChannel(CHANNEL, "Reprodução", NotificationManager.IMPORTANCE_LOW);
+            channel.setShowBadge(false);
+            notifications.createNotificationChannel(channel);
+        }
+        session = new MediaSessionCompat(this, "Comandante");
+        session.setFlags(MediaSessionCompat.FLAG_HANDLES_MEDIA_BUTTONS | MediaSessionCompat.FLAG_HANDLES_TRANSPORT_CONTROLS);
+        session.setCallback(new MediaSessionCompat.Callback() {
+            @Override public void onPlay() { resume(); }
+            @Override public void onPause() { pause(); }
+            @Override public void onSeekTo(long pos) { seek(pos); }
+            @Override public void onStop() { stopPlayback(); }
         });
-        sessao.setActive(true);
-        ContextCompat.registerReceiver(this, ruidoso, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
-                ContextCompat.RECEIVER_NOT_EXPORTED);
+        session.setActive(true);
     }
 
-    @Override
-    public int onStartCommand(Intent i, int flags, int startId) {
-        if (i == null || i.getAction() == null) {
-            if (!primeiroPlano) {
-                iniciarPrimeiroPlano();
-            }
-            return START_NOT_STICKY;
-        }
-        switch (i.getAction()) {
-            case A_ATUALIZAR:
-                atualizar(i.getStringExtra("titulo"), i.getStringExtra("artista"), i.getStringExtra("capa"),
-                        i.getLongExtra("dur", 0), i.getLongExtra("pos", 0), i.getBooleanExtra("tocando", false));
-                break;
-            case A_ANTERIOR:
-                comando("prev", 0);
-                break;
-            case A_ALTERNAR:
-                comando(tocando ? "pause" : "play", 0);
-                break;
-            case A_PROXIMA:
-                comando("next", 0);
-                break;
-            case A_FECHAR:
-                finalizar();
-                break;
-            default:
-                break;
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent == null) return START_NOT_STICKY;
+        String action = intent.getAction();
+        if (ACTION_PLAY.equals(action)) {
+            title = intent.getStringExtra("title");
+            artist = intent.getStringExtra("artist");
+            path = intent.getStringExtra("path");
+            duration = intent.getLongExtra("duration", 0);
+            startForegroundNow();
+            startTrack();
+        } else if (ACTION_TOGGLE.equals(action)) {
+            if (player != null && prepared && player.isPlaying()) pause(); else resume();
+        } else if (ACTION_PAUSE.equals(action)) {
+            pause();
+        } else if (ACTION_SEEK.equals(action)) {
+            seek(intent.getLongExtra("position", 0));
+        } else if (ACTION_BASS.equals(action)) {
+            setBass(intent.getIntExtra("strength", bassLevel));
         }
         return START_NOT_STICKY;
     }
 
-    private void iniciarPrimeiroPlano() {
-        ServiceCompat.startForeground(this, ID_NOTIF, montarNotificacao(),
+    private void startForegroundNow() {
+        if (foreground) return;
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-        primeiroPlano = true;
+        foreground = true;
     }
 
-    private void atualizar(String t, String a, String c, long dur, long pos, boolean toc) {
-        titulo = t == null ? "" : t;
-        artista = a == null ? "" : a;
-        duracao = dur;
-        posicao = pos;
-        tocando = toc;
-        capaUrl = (c == null || c.isEmpty()) ? LOGO : c;
-        if (!capaUrl.equals(capaCarregada)) carregarCapa(capaUrl);
-        if (toc) {
-            pedirFoco();
-            if (!wakeLock.isHeld()) wakeLock.acquire();
-        } else if (wakeLock.isHeld()) {
-            wakeLock.release();
-        }
-        publicar();
-    }
-
-    private void carregarCapa(final String url) {
-        capaCarregada = url;
-        capa = null;
-        exec.execute(() -> {
-            final Bitmap b = Arquivos.carregarImagem(this, url);
-            principal.post(() -> {
-                if (url.equals(capaCarregada)) {
-                    capa = b;
-                    publicar();
-                }
+    private void startTrack() {
+        releasePlayer();
+        try {
+            player = new MediaPlayer();
+            player.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build());
+            player.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK);
+            player.setDataSource(this, Uri.fromFile(new File(path)));
+            player.setOnPreparedListener(mp -> {
+                prepared = true;
+                duration = mp.getDuration();
+                requestFocus();
+                mp.start();
+                if (!wakeLock.isHeld()) wakeLock.acquire();
+                attachAudioEffects(mp.getAudioSessionId());
+                handler.removeCallbacks(ticker);
+                handler.post(ticker);
+                broadcastState();
+                publishSession();
+                updateNotification();
             });
-        });
+            player.setOnCompletionListener(mp -> {
+                mp.seekTo(0);
+                pause();
+            });
+            player.setOnErrorListener((mp, what, extra) -> {
+                sendError("Não foi possível reproduzir este arquivo.");
+                releasePlayer();
+                return true;
+            });
+            player.prepareAsync();
+            updateNotification();
+        } catch (Exception e) {
+            sendError("Falha ao abrir a faixa: " + e.getMessage());
+            releasePlayer();
+        }
     }
 
-    private void publicar() {
-        MediaMetadataCompat.Builder m = new MediaMetadataCompat.Builder()
-                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, titulo)
-                .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_TITLE, titulo)
-                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, artista)
-                .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_SUBTITLE, artista)
-                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, duracao > 0 ? duracao : -1);
-        if (capa != null) {
-            m.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, capa);
-            m.putBitmap(MediaMetadataCompat.METADATA_KEY_ART, capa);
-        }
-        sessao.setMetadata(m.build());
+    private void attachAudioEffects(int sessionId) {
+        releaseEffects();
+        try {
+            bassBoost = new BassBoost(0, sessionId);
+            if (bassBoost.getStrengthSupported()) bassBoost.setStrength((short) (bassLevel * 10));
+            bassBoost.setEnabled(bassLevel > 0);
+        } catch (Exception ignored) { bassBoost = null; }
+        try {
+            equalizer = new Equalizer(0, sessionId);
+            equalizer.setEnabled(true);
+            short bands = equalizer.getNumberOfBands();
+            for (short i = 0; i < bands; i++) {
+                int hz = equalizer.getCenterFreq(i) / 1000;
+                if (hz <= 250) {
+                    short[] range = equalizer.getBandLevelRange();
+                    int target = range[1] * bassLevel / 100;
+                    equalizer.setBandLevel(i, (short) Math.min(range[1], target));
+                }
+            }
+        } catch (Exception ignored) { equalizer = null; }
+        try {
+            visualizer = new Visualizer(sessionId);
+            visualizer.setCaptureSize(Visualizer.getCaptureSizeRange()[1]);
+            visualizer.setDataCaptureListener(new Visualizer.OnDataCaptureListener() {
+                @Override public void onWaveFormDataCapture(Visualizer v, byte[] waveform, int samplingRate) {}
+                @Override public void onFftDataCapture(Visualizer v, byte[] fft, int samplingRate) {
+                    byte[] copy = Arrays.copyOf(fft, fft.length);
+                    visualData = copy;
+                }
+            }, Visualizer.getMaxCaptureRate() / 2, false, true);
+            visualizer.setEnabled(true);
+        } catch (Exception ignored) { visualizer = null; }
+    }
 
-        long acoes = PlaybackStateCompat.ACTION_PLAY | PlaybackStateCompat.ACTION_PAUSE
-                | PlaybackStateCompat.ACTION_PLAY_PAUSE | PlaybackStateCompat.ACTION_SKIP_TO_NEXT
-                | PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS | PlaybackStateCompat.ACTION_SEEK_TO
-                | PlaybackStateCompat.ACTION_STOP;
-        sessao.setPlaybackState(new PlaybackStateCompat.Builder()
-                .setActions(acoes)
-                .setState(tocando ? PlaybackStateCompat.STATE_PLAYING : PlaybackStateCompat.STATE_PAUSED,
-                        posicao, tocando ? 1f : 0f, SystemClock.elapsedRealtime())
-                .build());
+    private void setBass(int level) {
+        bassLevel = Math.max(0, Math.min(100, level));
+        try {
+            if (bassBoost != null && bassBoost.getStrengthSupported()) {
+                bassBoost.setStrength((short) (bassLevel * 10));
+                bassBoost.setEnabled(bassLevel > 0);
+            }
+            if (equalizer != null) {
+                short bands = equalizer.getNumberOfBands();
+                short[] range = equalizer.getBandLevelRange();
+                for (short i = 0; i < bands; i++) {
+                    if (equalizer.getCenterFreq(i) / 1000 <= 250) {
+                        equalizer.setBandLevel(i, (short) (range[1] * bassLevel / 100));
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+    }
 
-        Notification n = montarNotificacao();
-        if (!primeiroPlano) {
-            ServiceCompat.startForeground(this, ID_NOTIF, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-            primeiroPlano = true;
+    private void requestFocus() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            if (focusRequest == null) {
+                focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                        .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                        .setOnAudioFocusChangeListener(change -> {
+                            if (change <= 0) pause();
+                            else if (change == AudioManager.AUDIOFOCUS_GAIN) resume();
+                        }).build();
+            }
+            audioManager.requestAudioFocus(focusRequest);
         } else {
-            gerenciador.notify(ID_NOTIF, n);
+            audioManager.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
         }
     }
 
-    private PendingIntent acao(String a, int codigo) {
-        Intent i = new Intent(this, PlayerService.class).setAction(a);
-        return PendingIntent.getService(this, codigo, i, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    private void resume() {
+        if (player == null || !prepared) return;
+        try {
+            requestFocus();
+            player.start();
+            if (!wakeLock.isHeld()) wakeLock.acquire();
+            broadcastState();
+            updateNotification();
+        } catch (Exception ignored) {}
     }
 
-    private Notification montarNotificacao() {
-        Intent abrir = new Intent(this, MainActivity.class).setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent conteudo = PendingIntent.getActivity(this, 0, abrir, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-
-        NotificationCompat.Builder b = new NotificationCompat.Builder(this, CANAL)
-                .setSmallIcon(R.drawable.ic_notificacao)
-                .setContentTitle(titulo.isEmpty() ? "Comandante" : titulo)
-                .setContentText(artista)
-                .setContentIntent(conteudo)
-                .setOngoing(true)
-                .setOnlyAlertOnce(true)
-                .setShowWhen(false)
-                .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
-                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                .addAction(android.R.drawable.ic_media_previous, "Anterior", acao(A_ANTERIOR, 1))
-                .addAction(tocando ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play,
-                        tocando ? "Pausar" : "Continuar", acao(A_ALTERNAR, 2))
-                .addAction(android.R.drawable.ic_media_next, "Próxima", acao(A_PROXIMA, 3))
-                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Fechar", acao(A_FECHAR, 4))
-                .setStyle(new androidx.media.app.NotificationCompat.MediaStyle()
-                        .setMediaSession(sessao.getSessionToken())
-                        .setShowActionsInCompactView(0, 1, 2));
-        if (capa != null) b.setLargeIcon(capa);
-        return b.build();
-    }
-
-    private void pedirFoco() {
-        if (temFoco) return;
-        if (pedidoFoco == null) {
-            pedidoFoco = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                    .setAudioAttributes(new AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build())
-                    .setOnAudioFocusChangeListener(focoListener, principal)
-                    .build();
+    private void pause() {
+        if (player != null && prepared && player.isPlaying()) {
+            player.pause();
+            if (wakeLock.isHeld()) wakeLock.release();
+            broadcastState();
+            updateNotification();
         }
-        temFoco = audio.requestAudioFocus(pedidoFoco) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
     }
 
-    private void soltarFoco() {
-        if (pedidoFoco != null) audio.abandonAudioFocusRequest(pedidoFoco);
-        temFoco = false;
+    private void seek(long position) {
+        if (player != null && prepared) {
+            player.seekTo((int) Math.max(0, Math.min(duration, position)));
+            broadcastState();
+        }
     }
 
-    private void comando(final String nome, final long arg) {
-        final WebView w = MainActivity.web;
-        if (w == null) return;
-        final String js = "window.comandoNativo&&window.comandoNativo('" + nome + "'," + arg + ")";
-        w.post(() -> w.evaluateJavascript(js, null));
-    }
-
-    private void finalizar() {
-        comando("pause", 0);
-        tocando = false;
+    private void stopPlayback() {
+        releasePlayer();
         if (wakeLock.isHeld()) wakeLock.release();
-        soltarFoco();
-        sessao.setActive(false);
         stopForeground(STOP_FOREGROUND_REMOVE);
-        primeiroPlano = false;
+        foreground = false;
         stopSelf();
     }
 
-    @Override
-    public void onDestroy() {
-        try {
-            unregisterReceiver(ruidoso);
-        } catch (Exception ignorado) {
+    private void releasePlayer() {
+        handler.removeCallbacks(ticker);
+        prepared = false;
+        releaseEffects();
+        if (player != null) {
+            try { player.stop(); } catch (Exception ignored) {}
+            try { player.release(); } catch (Exception ignored) {}
+            player = null;
         }
+    }
+
+    private void releaseEffects() {
+        if (visualizer != null) { try { visualizer.setEnabled(false); visualizer.release(); } catch (Exception ignored) {} visualizer = null; }
+        if (bassBoost != null) { try { bassBoost.setEnabled(false); bassBoost.release(); } catch (Exception ignored) {} bassBoost = null; }
+        if (equalizer != null) { try { equalizer.setEnabled(false); equalizer.release(); } catch (Exception ignored) {} equalizer = null; }
+        visualData = new byte[48];
+    }
+
+    private void broadcastState() {
+        Intent i = new Intent(EVENT_STATE);
+        i.setPackage(getPackageName());
+        i.putExtra("path", path);
+        i.putExtra("title", title);
+        i.putExtra("artist", artist);
+        i.putExtra("playing", player != null && prepared && player.isPlaying());
+        i.putExtra("duration", duration);
+        i.putExtra("position", player != null && prepared ? player.getCurrentPosition() : 0);
+        sendBroadcast(i);
+    }
+
+    private void sendError(String message) {
+        Intent i = new Intent(EVENT_ERROR);
+        i.setPackage(getPackageName());
+        i.putExtra("message", message);
+        sendBroadcast(i);
+    }
+
+    private void publishSession() {
+        if (session == null) return;
+        session.setMetadata(new MediaMetadataCompat.Builder()
+                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
+                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, artist)
+                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, duration).build());
+        long pos = player != null && prepared ? player.getCurrentPosition() : 0;
+        int state = player != null && prepared && player.isPlaying()
+                ? PlaybackStateCompat.STATE_PLAYING : PlaybackStateCompat.STATE_PAUSED;
+        session.setPlaybackState(new PlaybackStateCompat.Builder()
+                .setActions(PlaybackStateCompat.ACTION_PLAY | PlaybackStateCompat.ACTION_PAUSE |
+                        PlaybackStateCompat.ACTION_PLAY_PAUSE | PlaybackStateCompat.ACTION_SEEK_TO | PlaybackStateCompat.ACTION_STOP)
+                .setState(state, pos, state == PlaybackStateCompat.STATE_PLAYING ? 1f : 0f,
+                        SystemClock.elapsedRealtime()).build());
+    }
+
+    private PendingIntent serviceAction(String action, int code) {
+        Intent i = new Intent(this, PlayerService.class).setAction(action);
+        return PendingIntent.getService(this, code, i, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    private Notification notification() {
+        Intent open = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent content = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        return new NotificationCompat.Builder(this, CHANNEL)
+                .setSmallIcon(R.drawable.ic_notificacao)
+                .setContentTitle(title == null || title.isEmpty() ? "Comandante" : title)
+                .setContentText(artist)
+                .setContentIntent(content)
+                .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setOngoing(player != null && prepared && player.isPlaying())
+                .setOnlyAlertOnce(true)
+                .addAction(android.R.drawable.ic_media_pause, "Pausar", serviceAction(ACTION_PAUSE, 2))
+                .setStyle(new androidx.media.app.NotificationCompat.MediaStyle().setMediaSession(session.getSessionToken()))
+                .build();
+    }
+
+    private void updateNotification() {
+        if (foreground) notifications.notify(NOTIFICATION_ID, notification());
+    }
+
+    @Override public void onDestroy() {
+        releasePlayer();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
-        soltarFoco();
-        if (sessao != null) {
-            sessao.setActive(false);
-            sessao.release();
-        }
-        exec.shutdownNow();
-        instancia = null;
+        if (focusRequest != null && Build.VERSION.SDK_INT >= 26) audioManager.abandonAudioFocusRequest(focusRequest);
+        if (session != null) { session.setActive(false); session.release(); }
         super.onDestroy();
     }
 
-    @Override
-    public IBinder onBind(Intent i) {
-        return null;
-    }
+    @Override public IBinder onBind(Intent intent) { return null; }
 }

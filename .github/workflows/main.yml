@@ -10,6 +10,11 @@ on:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    env:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v5
@@ -19,6 +24,15 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.9
+      - name: Preparar assinatura permanente
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/comandante-release.jks"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/comandante-release.jks" >> "$GITHUB_ENV"
+            echo "ANDROID_RELEASE_SIGNING=true" >> "$GITHUB_ENV"
+          else
+            echo "ANDROID_RELEASE_SIGNING=false" >> "$GITHUB_ENV"
+          fi
       - name: Montar projeto Android nativo
         run: |
           P=proj
@@ -36,8 +50,15 @@ jobs:
           cp app_build.gradle $P/app/build.gradle
       - name: Build APK
         working-directory: proj
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: |
+          if [ "$ANDROID_RELEASE_SIGNING" = "true" ]; then
+            gradle assembleRelease --no-daemon --stacktrace
+          else
+            gradle assembleDebug --no-daemon --stacktrace
+          fi
       - uses: actions/upload-artifact@v4
         with:
-          name: Comandante-Native-APK
-          path: proj/app/build/outputs/apk/debug/*.apk
+          name: Comandante-APK
+          path: |
+            proj/app/build/outputs/apk/debug/*.apk
+            proj/app/build/outputs/apk/release/*.apk
